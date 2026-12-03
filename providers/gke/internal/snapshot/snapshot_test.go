@@ -15,8 +15,10 @@
 package snapshot
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"strings"
 	"testing"
@@ -811,8 +813,9 @@ func TestReconcileMigrationEnabledWorkspaceUsesSingletonPodMigration(t *testing.
 			t.Fatalf("expected PodMigration.spec to contain only 'storage', got %+v", pm.Object["spec"])
 		}
 		storage, ok := spec["storage"].(map[string]any)
-		if !ok || len(storage) != 1 || storage["location"] != "gs://test-bucket/kubeflow-notebooks" {
-			t.Fatalf("expected PodMigration.spec.storage to contain only location=\"gs://test-bucket/kubeflow-notebooks\", got %+v", spec["storage"])
+		wantLocation := "gs://test-bucket/" + testNamespace + "/kubeflow-notebooks"
+		if !ok || len(storage) != 1 || storage["location"] != wantLocation {
+			t.Fatalf("expected PodMigration.spec.storage to contain only location=%q, got %+v", wantLocation, spec["storage"])
 		}
 
 		if _, err := dynamicClient.Resource(podSnapshotPolicyGVR).Namespace(testNamespace).
@@ -1190,7 +1193,7 @@ func TestReconcileMigrationEnabledWorkspaceUsesSingletonPodMigration(t *testing.
 			"kind":       "PodMigration",
 			"metadata":   map[string]any{"name": DefaultPodMigrationName, "namespace": testNamespace},
 			"spec": map[string]any{
-				"storage": map[string]any{"location": "gs://test-bucket/kubeflow-notebooks"},
+				"storage": map[string]any{"location": "gs://test-bucket/" + testNamespace + "/kubeflow-notebooks"},
 			},
 			"status": map[string]any{
 				"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
@@ -1286,7 +1289,7 @@ func TestMutualExclusionBetweenWorkspacePauseAndPodMigration(t *testing.T) {
 		"kind":       "PodMigration",
 		"metadata":   map[string]any{"name": DefaultPodMigrationName, "namespace": testNamespace},
 		"spec": map[string]any{
-			"storage": map[string]any{"location": "gs://test-bucket/kubeflow-notebooks"},
+			"storage": map[string]any{"location": "gs://test-bucket/" + testNamespace + "/kubeflow-notebooks"},
 		},
 		"status": map[string]any{
 			"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
@@ -1546,7 +1549,7 @@ func TestMutualExclusionBetweenWorkspacePauseAndPodMigration(t *testing.T) {
 				"deletionTimestamp": "2026-01-01T00:00:00Z",
 			},
 			"spec": map[string]any{
-				"storage": map[string]any{"location": "gs://test-bucket/kubeflow-notebooks"},
+				"storage": map[string]any{"location": "gs://test-bucket/" + testNamespace + "/kubeflow-notebooks"},
 			},
 		}}
 		activeJob := &unstructured.Unstructured{Object: map[string]any{
@@ -1647,3 +1650,306 @@ func TestEnqueueWorkspacesForKindOnAddUpdateDelete(t *testing.T) {
 	}
 }
 
+// captureLogs redirects the standard package-level logger to capture log output
+// during a test. Because log.SetOutput mutates process-global state, tests
+// calling captureLogs must not use t.Parallel().
+func captureLogs(t *testing.T, fn func()) string {
+	t.Helper()
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(origOut)
+	fn()
+	return buf.String()
+}
+
+func TestPodMigrationStorageLocationNamespaceScoping(t *testing.T) {
+	ctx := context.Background()
+	key := types.NamespacedName{Namespace: testNamespace, Name: "ws-mig"}
+
+	t.Run("default location includes namespace even when default PodSnapshotStorageConfig uses legacy kubeflow-notebooks path", func(t *testing.T) {
+		defaultStorage := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": podsnapshotGroupVersion,
+			"kind":       "PodSnapshotStorageConfig",
+			"metadata":   map[string]any{"name": DefaultStorageConfigName},
+			"spec": map[string]any{
+				"snapshotStorageConfig": map[string]any{
+					"gcs": map[string]any{
+						"bucket": "shared-bucket",
+						"path":   "kubeflow-notebooks",
+					},
+				},
+			},
+		}}
+		ws := workspace("ws-mig", map[string]any{
+			AnnotationEnabled:             "true",
+			AnnotationPodMigrationEnabled: "true",
+		}, false)
+		controller, _, dynamicClient := newTestController(t, defaultStorage, ws)
+
+		logs := captureLogs(t, func() {
+			if _, err := controller.reconcileWorkspace(ctx, key); err != nil {
+				t.Fatalf("reconcile failed: %v", err)
+			}
+		})
+		if strings.Contains(logs, "Warning: storage location") {
+			t.Fatalf("unexpected unscoped storage warning for default config: %s", logs)
+		}
+
+		pm, err := dynamicClient.Resource(podMigrationGVR).Namespace(testNamespace).
+			Get(ctx, DefaultPodMigrationName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("expected PodMigration %q to be created: %v", DefaultPodMigrationName, err)
+		}
+		got, _, _ := unstructured.NestedString(pm.Object, "spec", "storage", "location")
+		want := "gs://shared-bucket/" + testNamespace + "/kubeflow-notebooks"
+		if got != want {
+			t.Fatalf("PodMigration spec.storage.location = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("custom storage-config with namespace-scoped path is preserved without warning", func(t *testing.T) {
+		customStorage := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": podsnapshotGroupVersion,
+			"kind":       "PodSnapshotStorageConfig",
+			"metadata":   map[string]any{"name": "scoped-custom-config"},
+			"spec": map[string]any{
+				"snapshotStorageConfig": map[string]any{
+					"gcs": map[string]any{
+						"bucket": "team-bucket",
+						"path":   "/" + testNamespace + "/team-checkpoints/",
+					},
+				},
+			},
+		}}
+		ws := workspace("ws-mig", map[string]any{
+			AnnotationPodMigrationEnabled: "true",
+			AnnotationStorageConfig:       "scoped-custom-config",
+		}, false)
+		controller, _, dynamicClient := newTestController(t, customStorage, ws)
+
+		logs := captureLogs(t, func() {
+			if _, err := controller.reconcileWorkspace(ctx, key); err != nil {
+				t.Fatalf("reconcile failed: %v", err)
+			}
+		})
+		if strings.Contains(logs, "Warning: storage location") {
+			t.Fatalf("unexpected unscoped storage warning for namespace-scoped custom config: %s", logs)
+		}
+
+		pm, err := dynamicClient.Resource(podMigrationGVR).Namespace(testNamespace).
+			Get(ctx, DefaultPodMigrationName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("expected PodMigration %q to be created: %v", DefaultPodMigrationName, err)
+		}
+		got, _, _ := unstructured.NestedString(pm.Object, "spec", "storage", "location")
+		want := "gs://team-bucket/" + testNamespace + "/team-checkpoints"
+		if got != want {
+			t.Fatalf("PodMigration spec.storage.location = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("custom storage-config with unscoped path is preserved verbatim and logs warning", func(t *testing.T) {
+		customStorage := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": podsnapshotGroupVersion,
+			"kind":       "PodSnapshotStorageConfig",
+			"metadata":   map[string]any{"name": "unscoped-custom-config"},
+			"spec": map[string]any{
+				"snapshotStorageConfig": map[string]any{
+					"gcs": map[string]any{
+						"bucket": "team-bucket",
+						"path":   "other-team/checkpoints",
+					},
+				},
+			},
+		}}
+		ws := workspace("ws-mig", map[string]any{
+			AnnotationPodMigrationEnabled: "true",
+			AnnotationStorageConfig:       "unscoped-custom-config",
+		}, false)
+		controller, _, dynamicClient := newTestController(t, customStorage, ws)
+
+		logs := captureLogs(t, func() {
+			if _, err := controller.reconcileWorkspace(ctx, key); err != nil {
+				t.Fatalf("reconcile failed: %v", err)
+			}
+		})
+		if !strings.Contains(logs, "Warning: storage location") || !strings.Contains(logs, "the first path segment must be") {
+			t.Fatalf("expected clear warning about first path segment for unscoped custom storage location, got logs: %s", logs)
+		}
+		if strings.Contains(logs, "--allow-bucket-root-storage-namespaces") {
+			t.Fatalf("non-empty path warning must not mention --allow-bucket-root-storage-namespaces: %s", logs)
+		}
+
+		pm, err := dynamicClient.Resource(podMigrationGVR).Namespace(testNamespace).
+			Get(ctx, DefaultPodMigrationName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("expected PodMigration %q to be created: %v", DefaultPodMigrationName, err)
+		}
+		got, _, _ := unstructured.NestedString(pm.Object, "spec", "storage", "location")
+		want := "gs://team-bucket/other-team/checkpoints"
+		if got != want {
+			t.Fatalf("custom path must not be silently rewritten: got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("custom storage-config with empty path is preserved as bucket root and logs warning", func(t *testing.T) {
+		customStorage := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": podsnapshotGroupVersion,
+			"kind":       "PodSnapshotStorageConfig",
+			"metadata":   map[string]any{"name": "root-custom-config"},
+			"spec": map[string]any{
+				"snapshotStorageConfig": map[string]any{
+					"gcs": map[string]any{
+						"bucket": "dedicated-bucket",
+						"path":   "",
+					},
+				},
+			},
+		}}
+		ws := workspace("ws-mig", map[string]any{
+			AnnotationPodMigrationEnabled: "true",
+			AnnotationStorageConfig:       "root-custom-config",
+		}, false)
+		controller, _, dynamicClient := newTestController(t, customStorage, ws)
+
+		logs := captureLogs(t, func() {
+			if _, err := controller.reconcileWorkspace(ctx, key); err != nil {
+				t.Fatalf("reconcile failed: %v", err)
+			}
+		})
+		if !strings.Contains(logs, "Warning: storage location") || !strings.Contains(logs, "--allow-bucket-root-storage-namespaces") {
+			t.Fatalf("expected bucket-root warning mentioning --allow-bucket-root-storage-namespaces, got logs: %s", logs)
+		}
+
+		pm, err := dynamicClient.Resource(podMigrationGVR).Namespace(testNamespace).
+			Get(ctx, DefaultPodMigrationName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("expected PodMigration %q to be created: %v", DefaultPodMigrationName, err)
+		}
+		got, _, _ := unstructured.NestedString(pm.Object, "spec", "storage", "location")
+		want := "gs://dedicated-bucket"
+		if got != want {
+			t.Fatalf("empty custom path must not be silently rewritten: got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("upgrades existing kubeflow-pod-migration CR from legacy unscoped default and surfaces Ready=False reason", func(t *testing.T) {
+		existingPM := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": podmigrationGroupVersion,
+			"kind":       "PodMigration",
+			"metadata":   map[string]any{"name": DefaultPodMigrationName, "namespace": testNamespace},
+			"spec": map[string]any{
+				"storage": map[string]any{"location": "gs://test-bucket/kubeflow-notebooks"},
+			},
+			"status": map[string]any{
+				"conditions": []any{
+					map[string]any{
+						"type":    "Ready",
+						"status":  "False",
+						"reason":  "UnscopedStorageLocation",
+						"message": "Storage location \"gs://test-bucket/kubeflow-notebooks\" is not scoped to namespace \"kubeflow-user\"",
+					},
+				},
+			},
+		}}
+		ws := workspace("ws-mig", map[string]any{
+			AnnotationEnabled:             "true",
+			AnnotationPodMigrationEnabled: "true",
+		}, false)
+		controller, _, dynamicClient := newTestController(t, existingPM, ws)
+
+		logs := captureLogs(t, func() {
+			if _, err := controller.reconcileWorkspace(ctx, key); err != nil {
+				t.Fatalf("reconcile failed: %v", err)
+			}
+		})
+		if !strings.Contains(logs, "reason=UnscopedStorageLocation") {
+			t.Fatalf("expected Ready=False reason to be surfaced in logs, got: %s", logs)
+		}
+
+		pm, err := dynamicClient.Resource(podMigrationGVR).Namespace(testNamespace).
+			Get(ctx, DefaultPodMigrationName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("failed to get PodMigration: %v", err)
+		}
+		got, _, _ := unstructured.NestedString(pm.Object, "spec", "storage", "location")
+		want := "gs://test-bucket/" + testNamespace + "/kubeflow-notebooks"
+		if got != want {
+			t.Fatalf("expected existing PodMigration to be patched to %q, got %q", want, got)
+		}
+	})
+
+	t.Run("does not warn about Workspace storage-config when namespace uses a non-default admin PodMigration", func(t *testing.T) {
+		customStorage := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": podsnapshotGroupVersion,
+			"kind":       "PodSnapshotStorageConfig",
+			"metadata":   map[string]any{"name": "unscoped-custom-config"},
+			"spec": map[string]any{
+				"snapshotStorageConfig": map[string]any{
+					"gcs": map[string]any{
+						"bucket": "team-bucket",
+						"path":   "other-team/checkpoints",
+					},
+				},
+			},
+		}}
+		adminPM := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": podmigrationGroupVersion,
+			"kind":       "PodMigration",
+			"metadata":   map[string]any{"name": "pm-team-shared", "namespace": testNamespace},
+			"spec": map[string]any{
+				"storage": map[string]any{"location": "gs://team-bucket/" + testNamespace + "/shared"},
+			},
+		}}
+		ws := workspace("ws-mig", map[string]any{
+			AnnotationPodMigrationEnabled: "true",
+			AnnotationStorageConfig:       "unscoped-custom-config",
+		}, false)
+		controller, _, _ := newTestController(t, customStorage, adminPM, ws)
+
+		logs := captureLogs(t, func() {
+			if _, err := controller.reconcileWorkspace(ctx, key); err != nil {
+				t.Fatalf("reconcile failed: %v", err)
+			}
+		})
+		if strings.Contains(logs, "Warning: storage location") {
+			t.Fatalf("must not emit storage-config warning when non-default PodMigration is active: %s", logs)
+		}
+	})
+}
+
+func TestIsNamespaceScopedStorageLocation(t *testing.T) {
+	tests := []struct {
+		name      string
+		location  string
+		namespace string
+		want      bool
+	}{
+		{name: "exact namespace path", location: "gs://bucket/kubeflow-user", namespace: "kubeflow-user", want: true},
+		{name: "namespace prefix with subpath", location: "gs://bucket/kubeflow-user/kubeflow-notebooks", namespace: "kubeflow-user", want: true},
+		{name: "single trailing slash allowed", location: "gs://bucket/kubeflow-user/", namespace: "kubeflow-user", want: true},
+		{name: "empty namespace", location: "gs://bucket/kubeflow-user", namespace: "", want: false},
+		{name: "missing gs scheme", location: "bucket/kubeflow-user", namespace: "kubeflow-user", want: false},
+		{name: "empty bucket", location: "gs:///kubeflow-user/foo", namespace: "kubeflow-user", want: false},
+		{name: "bucket root no slash", location: "gs://bucket", namespace: "kubeflow-user", want: false},
+		{name: "bucket root trailing slash", location: "gs://bucket/", namespace: "kubeflow-user", want: false},
+		{name: "wrong first segment", location: "gs://bucket/other-ns/kubeflow-notebooks", namespace: "kubeflow-user", want: false},
+		{name: "leading slash in path rejected", location: "gs://bucket//kubeflow-user/foo", namespace: "kubeflow-user", want: false},
+		{name: "consecutive slashes in path rejected", location: "gs://bucket/kubeflow-user//foo", namespace: "kubeflow-user", want: false},
+		{name: "dot segment rejected", location: "gs://bucket/kubeflow-user/.", namespace: "kubeflow-user", want: false},
+		{name: "dotdot segment rejected", location: "gs://bucket/kubeflow-user/../other", namespace: "kubeflow-user", want: false},
+		{name: "leading dot segment rejected", location: "gs://bucket/./kubeflow-user", namespace: "kubeflow-user", want: false},
+		{name: "whitespace in bucket rejected", location: "gs://my bucket/kubeflow-user", namespace: "kubeflow-user", want: false},
+		{name: "whitespace in path rejected", location: "gs://bucket/kubeflow-user/my path", namespace: "kubeflow-user", want: false},
+		{name: "tab in path rejected", location: "gs://bucket/kubeflow-user/foo\tbar", namespace: "kubeflow-user", want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isNamespaceScopedStorageLocation(tc.location, tc.namespace); got != tc.want {
+				t.Fatalf("isNamespaceScopedStorageLocation(%q, %q) = %v, want %v", tc.location, tc.namespace, got, tc.want)
+			}
+		})
+	}
+}
