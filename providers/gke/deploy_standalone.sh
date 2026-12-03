@@ -56,6 +56,14 @@ export IAP_SECRET_NAME="${IAP_SECRET_NAME:-}"
 # Optional: Deploy Kubeflow Trainer (v2) and Kubeflow Spark Operator
 export INSTALL_TRAINER="${INSTALL_TRAINER:-true}"
 export INSTALL_SPARK_OPERATOR="${INSTALL_SPARK_OPERATOR:-true}"
+# Optional: Deploy GKE Pod Migration Controller (gke-labs/pod-migration)
+export INSTALL_POD_MIGRATION="${INSTALL_POD_MIGRATION:-false}"
+export POD_MIGRATION_DIR="${POD_MIGRATION_DIR:-/tmp/gke-pod-migration}"
+# gke-labs/pod-migration publishes no prebuilt controller image: either set
+# POD_MIGRATION_IMAGE to an image you have built, or set BUILD_POD_MIGRATION_IMAGE=true to
+# build it from POD_MIGRATION_DIR and push it to Artifact Registry (requires docker).
+export POD_MIGRATION_IMAGE="${POD_MIGRATION_IMAGE:-}"
+export BUILD_POD_MIGRATION_IMAGE="${BUILD_POD_MIGRATION_IMAGE:-false}"
 
 # Optional: Register the example WorkspaceKinds from ../../images/workspacekinds/
 # (jupyterlab, codeserver) using prebuilt workspace images so users have something to launch
@@ -88,6 +96,19 @@ fi
 if [[ -z "${PILOT_USERS}" ]]; then
   echo "ERROR: PILOT_USERS is not set. Please run: export PILOT_USERS=\"user1@example.com,user2@example.com\"" >&2
   exit 1
+fi
+
+if [[ "${INSTALL_POD_MIGRATION}" == "true" ]]; then
+  if [[ -z "${POD_MIGRATION_IMAGE}" && "${BUILD_POD_MIGRATION_IMAGE}" != "true" ]]; then
+    echo "ERROR: INSTALL_POD_MIGRATION=true needs a controller image, and gke-labs/pod-migration publishes none." >&2
+    echo "Either set POD_MIGRATION_IMAGE to an image you have built, or set BUILD_POD_MIGRATION_IMAGE=true" >&2
+    echo "to build it from source and push it to ${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME} (requires docker)." >&2
+    exit 1
+  fi
+  if [[ "${BUILD_POD_MIGRATION_IMAGE}" == "true" ]] && ! command -v docker >/dev/null 2>&1; then
+    echo "ERROR: BUILD_POD_MIGRATION_IMAGE=true requires docker on PATH." >&2
+    exit 1
+  fi
 fi
 
 # Pre-flight check: verify that project allows external HTTP/HTTPS load balancers
@@ -139,6 +160,7 @@ echo "  TAG:                 ${TAG}"
 echo "  SNAPSHOT_GCS_BUCKET: ${SNAPSHOT_GCS_BUCKET}"
 echo "  INSTALL_TRAINER:     ${INSTALL_TRAINER}"
 echo "  INSTALL_SPARK:       ${INSTALL_SPARK_OPERATOR}"
+echo "  INSTALL_MIGRATION:   ${INSTALL_POD_MIGRATION}"
 echo "  SAMPLE_WORKSPACEKIND:${APPLY_SAMPLE_WORKSPACEKIND}"
 echo "=================================================================="
 
@@ -636,6 +658,67 @@ if [[ "${INSTALL_TRAINER}" == "true" || "${INSTALL_SPARK_OPERATOR}" == "true" ]]
 fi
 
 # ==============================================================================
+# Step 7b: Optional GKE Pod Migration Controller (gke-labs/pod-migration)
+# ==============================================================================
+if [[ "${INSTALL_POD_MIGRATION}" == "true" ]]; then
+  echo "=================================================================="
+  echo "Step 7b: Deploying GKE Pod Migration Controller..."
+  echo "=================================================================="
+  if [[ ! -d "${POD_MIGRATION_DIR}" ]]; then
+    git clone https://github.com/gke-labs/pod-migration.git "${POD_MIGRATION_DIR}"
+  elif [[ ! -f "${POD_MIGRATION_DIR}/controller/deploy.yaml" || ! -d "${POD_MIGRATION_DIR}/controller/config/crd/bases" ]]; then
+    echo "ERROR: ${POD_MIGRATION_DIR} exists but is not a gke-labs/pod-migration checkout (missing controller/deploy.yaml or controller/config/crd/bases)." >&2
+    echo "Remove it or point POD_MIGRATION_DIR at a valid clone." >&2
+    exit 1
+  fi
+  if [[ "${BUILD_POD_MIGRATION_IMAGE}" == "true" ]]; then
+    # controller/Dockerfile refuses to build without LDFLAGS; mirror `make docker-build`.
+    PM_GIT_COMMIT="$(git -C "${POD_MIGRATION_DIR}" rev-parse HEAD 2>/dev/null || echo unknown)"
+    PM_VERSION="$(git -C "${POD_MIGRATION_DIR}" describe --tags --match 'v*' --dirty 2>/dev/null || echo v0.1.0-dev)"
+    PM_BUILD_DATE="$(git -C "${POD_MIGRATION_DIR}" log -1 --format=%cI 2>/dev/null || echo unknown)"
+    PM_VERSION_PKG="github.com/gke-labs/pod-migration/controller/internal/version"
+    PM_LDFLAGS="-w -X '${PM_VERSION_PKG}.Version=${PM_VERSION}' -X '${PM_VERSION_PKG}.GitCommit=${PM_GIT_COMMIT}' -X '${PM_VERSION_PKG}.BuildDate=${PM_BUILD_DATE}'"
+    if [[ -z "${POD_MIGRATION_IMAGE}" ]]; then
+      POD_MIGRATION_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/pod-migration-controller:${PM_GIT_COMMIT:0:12}"
+      if ! gcloud artifacts repositories describe "${REPO_NAME}" --location="${REGION}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+        gcloud artifacts repositories create "${REPO_NAME}" --repository-format=docker \
+          --location="${REGION}" --project="${PROJECT_ID}"
+      fi
+    fi
+    PM_REGISTRY_HOST="${POD_MIGRATION_IMAGE%%/*}"
+    if [[ "${PM_REGISTRY_HOST}" =~ (pkg\.dev|gcr\.io)$ ]]; then
+      gcloud auth configure-docker "${PM_REGISTRY_HOST}" --quiet
+    fi
+    # --mount=type=cache in controller/Dockerfile needs BuildKit (default only on Docker >= 23).
+    DOCKER_BUILDKIT=1 docker build --platform=linux/amd64 --build-arg LDFLAGS="${PM_LDFLAGS}" \
+      -t "${POD_MIGRATION_IMAGE}" "${POD_MIGRATION_DIR}/controller"
+    docker push "${POD_MIGRATION_IMAGE}"
+  fi
+  echo "Using pod-migration-controller image: ${POD_MIGRATION_IMAGE}"
+  # Images in Artifact Registry need reader access for the node service account.
+  if [[ "${POD_MIGRATION_IMAGE}" =~ ^([a-z0-9-]+)-docker\.pkg\.dev/([^/]+)/([^/]+)/ ]]; then
+    PM_AR_LOCATION="${BASH_REMATCH[1]}"
+    PM_AR_PROJECT="${BASH_REMATCH[2]}"
+    PM_AR_REPO="${BASH_REMATCH[3]}"
+    GKE_SA="$(gcloud iam service-accounts list --project="${PROJECT_ID}" --filter="displayName:Compute Engine default service account" --format='value(email)' 2>/dev/null | head -n1 || true)"
+    if [[ -z "${GKE_SA}" ]] || ! gcloud artifacts repositories add-iam-policy-binding "${PM_AR_REPO}" \
+        --location="${PM_AR_LOCATION}" --project="${PM_AR_PROJECT}" \
+        --member="serviceAccount:${GKE_SA}" --role="roles/artifactregistry.reader" >/dev/null 2>&1; then
+      echo "WARNING: could not grant roles/artifactregistry.reader on ${PM_AR_PROJECT}/${PM_AR_LOCATION}/${PM_AR_REPO} to the Compute Engine default service account." >&2
+    fi
+    echo "NOTE: if your nodes use a custom service account, grant it roles/artifactregistry.reader on ${PM_AR_REPO} or the controller will hit ImagePullBackOff."
+  fi
+  # controller/deploy.yaml does not include the CRDs; apply them and wait before starting the controller.
+  kubectl --context="${CONTEXT}" apply -f "${POD_MIGRATION_DIR}/controller/config/crd/bases"
+  kubectl --context="${CONTEXT}" wait --for=condition=Established \
+    crd/podmigrations.podmigration.gke.io crd/podmigrationjobs.podmigration.gke.io --timeout=60s
+  sed -E "s|image: .*CONTROLLER_IMAGE.*|image: ${POD_MIGRATION_IMAGE}|g" \
+    "${POD_MIGRATION_DIR}/controller/deploy.yaml" | kubectl --context="${CONTEXT}" apply -f -
+  kubectl --context="${CONTEXT}" -n pod-migration-system rollout status \
+    deployment/pod-migration-controller --timeout=180s
+fi
+
+# ==============================================================================
 # Step 8: Admit Users via IAP & Apply Tenant RBAC + Sample WorkspaceKind
 # ==============================================================================
 echo "=================================================================="
@@ -671,6 +754,13 @@ kubectl kustomize --load-restrictor=LoadRestrictionsNone "${SCRIPT_DIR}/manifest
 
 kubectl --context="${CONTEXT}" apply --server-side --field-manager=notebooks-gke-pilot \
   -f "${SCRIPT_DIR}/rendered/ready/customer-pilot.json"
+
+# pod-migration's eviction/scheduling-gate webhooks and restore-order admission policy only
+# act on namespaces labeled pod-migration.gke.io/managed=true.
+if [[ "${INSTALL_POD_MIGRATION}" == "true" ]]; then
+  kubectl --context="${CONTEXT}" label namespace "${TENANT_NAMESPACE}" \
+    pod-migration.gke.io/managed=true --overwrite
+fi
 
 # Register the example WorkspaceKinds from ../../images/workspacekinds/ so that the
 # tenant has ready-to-use Workspace options as soon as the deployment finishes.

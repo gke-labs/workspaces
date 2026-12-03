@@ -195,6 +195,8 @@ export REGISTRY="ghcr.io/gke-labs/workspaces"        # Registry hosting prebuilt
 export TAG="latest"
 export INSTALL_TRAINER="true"
 export INSTALL_SPARK_OPERATOR="true"
+export INSTALL_POD_MIGRATION="false"              # Optional: Deploy GKE Pod Migration Controller
+export BUILD_POD_MIGRATION_IMAGE="false"          # With INSTALL_POD_MIGRATION=true: build the controller image, or set POD_MIGRATION_IMAGE
 export APPLY_SAMPLE_WORKSPACEKIND="true"
 export SAMPLE_WORKSPACEKINDS="${REPO_ROOT}/images/workspacekinds/jupyterlab.yaml ${REPO_ROOT}/images/workspacekinds/codeserver-python.yaml"
 export GCS_BUCKET="${PROJECT_ID}-${TENANT_NAMESPACE}-bucket" # Injected into Workspace Pods as $GCS_BUCKET (not created by the script)
@@ -231,6 +233,10 @@ Every variable read by [`deploy_standalone.sh`](deploy_standalone.sh), with its 
 | `TAG` | `latest` | Tag of prebuilt standalone core images. |
 | `APPLY_SAMPLE_WORKSPACEKIND` | `true` | Register the example `jupyterlab` and `codeserver` WorkspaceKinds (using prebuilt workspace images) after tenant RBAC is applied. |
 | `SAMPLE_WORKSPACEKINDS` | `<repo-root>/images/workspacekinds/jupyterlab.yaml <repo-root>/images/workspacekinds/codeserver-python.yaml` | WorkspaceKind manifests applied when `APPLY_SAMPLE_WORKSPACEKIND=true`. |
+| `INSTALL_POD_MIGRATION` | `false` | Optional: Deploy the GKE Pod Migration Controller ([`gke-labs/pod-migration`](https://github.com/gke-labs/pod-migration)) for live node-drain migration and best-effort checkpointing on spot/preemptible node shutdown: Pods are checkpointed and restored on another node, which reduces lost progress (Pods still see restore downtime, a new IP, and dropped connections). Also labels `TENANT_NAMESPACE` with `pod-migration.gke.io/managed=true`. |
+| `POD_MIGRATION_DIR` | `/tmp/gke-pod-migration` | Local clone of `gke-labs/pod-migration` when `INSTALL_POD_MIGRATION=true`. |
+| `POD_MIGRATION_IMAGE` | *(empty)* | `pod-migration-controller` image to deploy when `INSTALL_POD_MIGRATION=true`. `gke-labs/pod-migration` publishes no prebuilt image, so set this or `BUILD_POD_MIGRATION_IMAGE=true`; the script exits otherwise. With `BUILD_POD_MIGRATION_IMAGE=true` this is the push destination and defaults to `${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/pod-migration-controller:<12-char-git-sha>`. For Artifact Registry images the script grants `roles/artifactregistry.reader` to the Compute Engine default service account; grant it yourself if your nodes use a custom service account. |
+| `BUILD_POD_MIGRATION_IMAGE` | `false` | Build `pod-migration-controller` from `POD_MIGRATION_DIR` (with the `LDFLAGS` that `make docker-build` uses) and push it to `POD_MIGRATION_IMAGE`. When `POD_MIGRATION_IMAGE` is unset, also creates the `REPO_NAME` Artifact Registry repository if needed. Requires `docker`. |
 | `APPLY_COMPUTE_CLASSES` | `true` | With `APPLY_SAMPLE_WORKSPACEKIND=true`, also apply the GPU/TPU ComputeClasses used by the WorkspaceKinds' accelerator pod options. |
 | `COMPUTE_CLASSES_DIR` | `<repo-root>/examples/compute-classes` | Directory of ComputeClass manifests applied when `APPLY_COMPUTE_CLASSES=true`. |
 | `GCS_BUCKET` | `${PROJECT_ID}-${TENANT_NAMESPACE}-bucket` | Bucket name injected into every Workspace Pod as `$GCS_BUCKET`. Not created by the script. |
@@ -243,7 +249,7 @@ Every variable read by [`deploy_standalone.sh`](deploy_standalone.sh), with its 
 | `DIST_DIR` | `/tmp/kubeflow-community-distribution` | Local clone of `kubeflow/community-distribution`. |
 
 > [!NOTE]
-> [`cleanup_standalone.sh`](cleanup_standalone.sh) reads `PROJECT_ID`, `CLUSTER_NAME`, `LOCATION`, `TENANT_NAMESPACE`, `ADDRESS_NAME`, `CERTIFICATE_NAME`, `CERTIFICATE_MAP`, `CONTEXT`, `SNAPSHOT_GCS_BUCKET`, and `DIST_DIR`, plus two of its own: `DELETE_EDGE_RESOURCES` (default `false`) and `DELETE_SNAPSHOT_BUCKET` (default `false`).
+> [`cleanup_standalone.sh`](cleanup_standalone.sh) reads `PROJECT_ID`, `CLUSTER_NAME`, `LOCATION`, `TENANT_NAMESPACE`, `ADDRESS_NAME`, `CERTIFICATE_NAME`, `CERTIFICATE_MAP`, `CONTEXT`, `SNAPSHOT_GCS_BUCKET`, `DIST_DIR`, and `POD_MIGRATION_DIR`, plus two of its own: `DELETE_EDGE_RESOURCES` (default `false`) and `DELETE_SNAPSHOT_BUCKET` (default `false`).
 
 Authenticate `kubectl` to your cluster:
 
@@ -1126,6 +1132,30 @@ When a Pod is created for a snapshot-enabled `Workspace`, the `POST /mutate-pod`
 > - **Not every process survives**: the checkpoint captures the container's init process tree, so notebook kernels and processes you started from a JupyterLab terminal come back. Processes you started with `kubectl exec ... &` are **not** restored — see [What survives a pause](../../examples/resumable-notebooks/README.md#what-survives-a-pause-and-what-does-not).
 > - For in-depth technical analysis, gVisor CRIU constraints, and pilot records, see [docs/gke-pilot-codelab.md](../../docs/gke-pilot-codelab.md).
 
+### Step 7.5b: Live Pod Migration Opt-In (`pod-migration.gke.io/enabled`)
+
+When the GKE Pod Migration Controller (`INSTALL_POD_MIGRATION=true` in `deploy_standalone.sh`) is installed on the cluster, a resumable `Workspace` (or `WorkspaceKind`) can opt into **both** UI/CLI Pause/Resume (`spec.paused: true/false`) **and** live node-drain migration (`kubectl drain` / `PodMigrationJob`) by adding the `pod-migration.gke.io/enabled: "true"` annotation:
+
+```yaml
+apiVersion: kubeflow.org/v1beta1
+kind: Workspace
+metadata:
+  name: my-notebook
+  namespace: team-a
+  annotations:
+    snapshot.workspaces.gke.io/enabled: "true"
+    pod-migration.gke.io/enabled: "true"
+```
+
+Prerequisites:
+- **Managed namespace**: `pod-migration` only intercepts evictions and gates replacement Pods in namespaces labeled `pod-migration.gke.io/managed=true`. `deploy_standalone.sh` labels `${TENANT_NAMESPACE}`; label any other tenant namespace yourself (`kubectl label namespace <ns> pod-migration.gke.io/managed=true`).
+- **Namespace-scoped storage path**: `pod-migration-controller` requires the first path segment of `PodMigration.spec.storage.location` to be the namespace (`gs://<bucket>/<namespace>/...`); otherwise the `PodMigration` stays `Ready=False` (`UnscopedStorageLocation`). The addon's built-in default (`gs://${SNAPSHOT_GCS_BUCKET}/kubeflow-notebooks`, used when `snapshot.workspaces.gke.io/storage-config` is unset or names the default `kubeflow-pod-snapshot-storage-config`) is **not** namespace-scoped yet, so for now set `snapshot.workspaces.gke.io/storage-config` on the `Workspace` or `WorkspaceKind` to a `PodSnapshotStorageConfig` whose `gcs.path` starts with the namespace (for example `path: "team-a/kubeflow-notebooks"`; see [Step 7.1](#step-71-configure-snapshot_gcs_bucket-iam-workload-identity--gke-service-agent--lifecycle-rule) Approach A).
+
+When `pod-migration.gke.io/enabled: "true"` is set:
+1. **Pod Admission**: `gke-workspace-snapshot-addon` (`POST /mutate-pod`) automatically injects the label `pod-migration.gke.io/enabled: "true"` onto the Workspace `Pod` at creation time (satisfying tenant `ValidatingAdmissionPolicy` rules that disallow user-supplied `podTemplate.podMetadata.labels`).
+2. **Single Namespace Policy Ownership & Storage Bridging**: `gke-workspace-snapshot-addon` reconciles a singleton `PodMigration` CR (`kubeflow-pod-migration`) in `${TENANT_NAMESPACE}` (bridging `snapshot.workspaces.gke.io/storage-config` into `PodMigration.spec.storage.location` or defaulting to `gs://${SNAPSHOT_GCS_BUCKET}/kubeflow-notebooks`) instead of creating a conflicting per-Workspace `PodSnapshotPolicy`. Both UI Pause/Resume and live node-drain migrations share the single `PodSnapshotPolicy` (`psp-kubeflow-pod-migration-manual`) managed by `pod-migration-controller`.
+3. **Mutual Exclusion & Consumed Migration Snapshot Cleanup**: While a live migration (`PodMigrationJob`) is active or the Pod is fenced (`pod-migration.gke.io/fenced: "true"`), UI Pause requests (`spec.paused: true`) are rejected by admission control with `422 Unprocessable Entity`; the Workspace stays in its current phase. Conversely, while UI Pause is checkpointing the addon sets the `snapshot.workspaces.gke.io/active` readiness gate to `False`; `pod-migration` skips migrating Pods with any unsatisfied readiness gate, so an eviction during that window proceeds without migration. Once a migrated Pod restores and becomes `Ready=True`, consumed migration `PodSnapshot`s (labeled `gke-pod-snapshot-triggered-by: psmt-*`) are automatically garbage-collected.
+
 ### Step 7.6: Package Management & Persistence Across Restarts
 
 When a workspace Pod restarts, is rescheduled, or resumes from a stateless pause, the ephemeral container root filesystem (`/`) is recreated, while the user home volume (`/home/jovyan` mounted via PVC) is preserved.
@@ -1338,8 +1368,8 @@ Tear the deployment down with the automated cleanup script:
 
 By default, [`cleanup_standalone.sh`](cleanup_standalone.sh) removes, in this order:
 1. The snapshot mutating webhook (`gke-workspace-snapshot-mutating-webhook`) **first**, so Workspace and Pod teardown is never intercepted, plus the `gke-snapshot-webhook-cert` Certificate and Secret.
-2. All tenant workloads in `${TENANT_NAMESPACE}`: `workspaces`, `podsnapshotmanualtriggers`, `podsnapshots`, `podsnapshotpolicies`, the cluster-scoped `podsnapshotstorageconfig/kubeflow-pod-snapshot-storage-config`, `configmap/jupyter-ipc-config`, `trainjobs`, `sparkconnects`, `sparkapplications`, and the example `fashion-mnist-inference` Deployment/Service.
-3. Kubeflow Spark Operator and Kubeflow Trainer — **only if `${DIST_DIR}` (default `/tmp/kubeflow-community-distribution`) still exists locally.**
+2. All tenant workloads in `${TENANT_NAMESPACE}`: `workspaces`, `podmigrationjobs`, `podsnapshotmanualtriggers`, `podsnapshots`, `podmigrations`, `podsnapshotpolicies`, the cluster-scoped `podsnapshotstorageconfig/kubeflow-pod-snapshot-storage-config`, `configmap/jupyter-ipc-config`, `trainjobs`, `sparkconnects`, `sparkapplications`, and the example `fashion-mnist-inference` Deployment/Service.
+3. Kubeflow Spark Operator and Kubeflow Trainer — **only if `${DIST_DIR}` (default `/tmp/kubeflow-community-distribution`) still exists locally.** Then, if the GKE Pod Migration Controller is installed (detected on the cluster, not from local files): the `pod-migration.gke.io/managed` label on `${TENANT_NAMESPACE}`, all `podmigrationjobs`/`podmigrations` in every namespace (finalizers still stuck after 120s are cleared, which can leave controller-created `pssc-*` storage configs and `psp-*-manual` policies behind), the controller (`pod-migration-system`, its webhooks, admission policy, RBAC, and flow control objects, using `${POD_MIGRATION_DIR}/controller/deploy.yaml` when present and object names otherwise), and the two `podmigration.gke.io` CRDs.
 4. The `jupyterlab`, `gke-jupyterlab`, `jupyterlab-resumable`, and `codeserver` WorkspaceKinds, and the ComputeClasses in `examples/compute-classes/` if that directory exists.
 5. The rendered edge, application, and isolation resources — **only if `providers/gke/rendered/ready/` still exists locally.**
 6. The `notebooks-gke-pilot-workspaces` ValidatingAdmissionPolicy and its binding, and the `notebooks-connections` namespace.
