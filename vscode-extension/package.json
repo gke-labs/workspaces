@@ -164,7 +164,7 @@
     "package": "npm run compile && npx --yes @vscode/vsce package --no-git-tag-version -o jupyter-workspace-sync.vsix"
   },
   "dependencies": {
-    "ws": "^8.18.0"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
