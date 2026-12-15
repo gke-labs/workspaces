@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM node:22-bookworm-slim AS builder
+FROM node:26-slim AS builder
 WORKDIR /src
 COPY workspaces/frontend/package*.json ./
 RUN npm ci
