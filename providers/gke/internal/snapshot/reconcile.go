@@ -391,18 +391,26 @@ func parseCheckpointStart(value string) (time.Time, bool) {
 	return startedAt, true
 }
 
-func conditionTrue(object *unstructured.Unstructured, conditionType string) bool {
+func conditionStatus(object *unstructured.Unstructured, conditionType string) (status, reason, message string, found bool) {
 	conditions, _, _ := unstructured.NestedSlice(object.Object, "status", "conditions")
 	for _, entry := range conditions {
 		condition, ok := entry.(map[string]any)
 		if !ok {
 			continue
 		}
-		if condition["type"] == conditionType && condition["status"] == "True" {
-			return true
+		if condition["type"] == conditionType {
+			status, _ = condition["status"].(string)
+			reason, _ = condition["reason"].(string)
+			message, _ = condition["message"].(string)
+			return status, reason, message, true
 		}
 	}
-	return false
+	return "", "", "", false
+}
+
+func conditionTrue(object *unstructured.Unstructured, conditionType string) bool {
+	status, _, _, found := conditionStatus(object, conditionType)
+	return found && status == "True"
 }
 
 // workspaceOwnerReference ties a resource we create to its Workspace so that the
@@ -787,9 +795,16 @@ func (c *Controller) ensureStorageConfigAndPolicy(ctx context.Context, workspace
 // resolveStorageLocation determines the gs://<bucket>/<path> URI for a PodMigration
 // CR, honoring a custom cluster-scoped PodSnapshotStorageConfig when referenced by
 // snapshot.workspaces.gke.io/storage-config and falling back to the addon's
-// default bucket otherwise.
-func (c *Controller) resolveStorageLocation(ctx context.Context, storageConfigName string) (string, error) {
-	defaultLocation := fmt.Sprintf("gs://%s/kubeflow-notebooks", c.bucket)
+// namespace-scoped default (gs://<bucket>/<namespace>/kubeflow-notebooks) otherwise.
+// When using DefaultStorageConfigName with its legacy default path ("kubeflow-notebooks"),
+// the path is also scoped to <namespace>/kubeflow-notebooks so PodMigration stays
+// compatible with clusters that also run non-migration Workspaces. Custom
+// storage-config paths (including empty bucket-root paths) are preserved verbatim.
+func (c *Controller) resolveStorageLocation(ctx context.Context, namespace, storageConfigName string) (string, error) {
+	defaultLocation := fmt.Sprintf("gs://%s/%s/kubeflow-notebooks", c.bucket, namespace)
+	if namespace == "" {
+		defaultLocation = fmt.Sprintf("gs://%s/kubeflow-notebooks", c.bucket)
+	}
 	if storageConfigName == "" {
 		return defaultLocation, nil
 	}
@@ -809,10 +824,72 @@ func (c *Controller) resolveStorageLocation(ctx context.Context, storageConfigNa
 	}
 	path, _, _ := unstructured.NestedString(storageConfig.Object, "spec", "snapshotStorageConfig", "gcs", "path")
 	path = strings.Trim(path, "/")
+	if storageConfigName == DefaultStorageConfigName && path == "kubeflow-notebooks" {
+		if namespace == "" {
+			return fmt.Sprintf("gs://%s/kubeflow-notebooks", bucket), nil
+		}
+		return fmt.Sprintf("gs://%s/%s/kubeflow-notebooks", bucket, namespace), nil
+	}
 	if path == "" {
 		return fmt.Sprintf("gs://%s", bucket), nil
 	}
 	return fmt.Sprintf("gs://%s/%s", bucket, path), nil
+}
+
+// parseGCSStorageLocation mirrors upstream pod-migration-controller's
+// ParseStorageLocation rules: gs://<bucket>[/<path>] with a non-empty bucket,
+// no whitespace, no leading '/' or '//' in path, and no '.', '..', or empty segments
+// (a single trailing '/' is allowed and trimmed).
+func parseGCSStorageLocation(location string) (bucket, path string, ok bool) {
+	rest, hasPrefix := strings.CutPrefix(location, "gs://")
+	if !hasPrefix {
+		return "", "", false
+	}
+	bucket, rawPath, hasSlash := strings.Cut(rest, "/")
+	if bucket == "" || strings.ContainsAny(bucket, " \t\r\n") {
+		return "", "", false
+	}
+	if !hasSlash {
+		return bucket, "", true
+	}
+	if strings.HasPrefix(rawPath, "/") || strings.Contains(rawPath, "//") || strings.ContainsAny(rawPath, " \t\r\n") {
+		return "", "", false
+	}
+	trimmed := strings.TrimSuffix(rawPath, "/")
+	if trimmed == "" {
+		return bucket, "", true
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", "", false
+		}
+	}
+	return bucket, trimmed, true
+}
+
+// isNamespaceScopedStorageLocation reports whether location is a valid
+// gs://<bucket>/<path> URI whose first path segment equals namespace (matching
+// pod-migration-controller's ValidateStorageLocationForNamespace rule).
+func isNamespaceScopedStorageLocation(location, namespace string) bool {
+	if namespace == "" {
+		return false
+	}
+	_, path, ok := parseGCSStorageLocation(location)
+	if !ok || path == "" {
+		return false
+	}
+	firstSegment, _, _ := strings.Cut(path, "/")
+	return firstSegment == namespace
+}
+
+func warnUnscopedStorageLocation(namespace, source, storageLocation string) {
+	if _, path, ok := parseGCSStorageLocation(storageLocation); ok && path == "" {
+		logf("reconciler", "Warning: storage location %q (%s) targets the bucket root without a path; pod-migration-controller will reject it with Ready=False (UnscopedStorageLocation) unless --allow-bucket-root-storage-namespaces explicitly binds namespace %q to this bucket (and the pod-migration-storage-location admission policy rejects bucket-root paths regardless)",
+			storageLocation, source, namespace)
+		return
+	}
+	logf("reconciler", "Warning: storage location %q (%s) is not scoped to namespace %q (the first path segment must be %q, e.g. gs://<bucket>/%s/...); pod-migration-controller will reject it with Ready=False (UnscopedStorageLocation)",
+		storageLocation, source, namespace, namespace, namespace)
 }
 
 // namespaceMigrationStorageUnambiguous reports whether every migration-enabled
@@ -838,7 +915,7 @@ func (c *Controller) namespaceMigrationStorageUnambiguous(ctx context.Context, w
 		if !enabled {
 			continue
 		}
-		otherLocation, err := c.resolveStorageLocation(ctx, otherStorageConfig)
+		otherLocation, err := c.resolveStorageLocation(ctx, other.GetNamespace(), otherStorageConfig)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				return false, nil
@@ -864,7 +941,7 @@ func (c *Controller) ensurePodMigration(ctx context.Context, workspace *unstruct
 		logf("reconciler", "PodMigration CRD (%s) is not installed; falling back to per-Workspace PodSnapshotPolicy for %s/%s", podmigrationGroupVersion, namespace, name)
 		return false, nil
 	}
-	storageLocation, err := c.resolveStorageLocation(ctx, storageConfigName)
+	storageLocation, err := c.resolveStorageLocation(ctx, namespace, storageConfigName)
 	if err != nil {
 		return false, err
 	}
@@ -895,7 +972,13 @@ func (c *Controller) ensurePodMigration(ctx context.Context, workspace *unstruct
 		}
 	}
 
+	storageConfigSource := fmt.Sprintf("from %s=%q", AnnotationStorageConfig, storageConfigName)
+	warnedUnscoped := false
 	if !hasLivePM && !hasTerminatingPM {
+		if !isNamespaceScopedStorageLocation(storageLocation, namespace) {
+			warnUnscopedStorageLocation(namespace, storageConfigSource, storageLocation)
+			warnedUnscoped = true
+		}
 		pm := &unstructured.Unstructured{
 			Object: map[string]any{
 				"apiVersion": podmigrationGroupVersion,
@@ -930,6 +1013,10 @@ func (c *Controller) ensurePodMigration(ctx context.Context, workspace *unstruct
 				return false, err
 			}
 			if unambiguous {
+				if !isNamespaceScopedStorageLocation(storageLocation, namespace) {
+					warnUnscopedStorageLocation(namespace, storageConfigSource, storageLocation)
+					warnedUnscoped = true
+				}
 				patch, err := json.Marshal(map[string]any{
 					"spec": map[string]any{
 						"storage": map[string]any{
@@ -956,6 +1043,28 @@ func (c *Controller) ensurePodMigration(ctx context.Context, workspace *unstruct
 	// labeling an already-running Pod, so the Pod never goes without a ready
 	// PodSnapshotPolicy.
 	if hasTerminatingPM || readyPM == nil {
+		if readyPM == nil {
+			loggedReadyFalse := false
+			for _, item := range migrations {
+				if item.GetDeletionTimestamp() != nil {
+					continue
+				}
+				if status, reason, message, found := conditionStatus(item, "Ready"); found && status == "False" {
+					logf("reconciler", "PodMigration %s/%s is not Ready (reason=%s): %s", namespace, item.GetName(), reason, message)
+					loggedReadyFalse = true
+				}
+			}
+			if !loggedReadyFalse && !warnedUnscoped && defaultPM != nil {
+				pmLocation, _, _ := unstructured.NestedString(defaultPM.Object, "spec", "storage", "location")
+				if !isNamespaceScopedStorageLocation(pmLocation, namespace) {
+					source := storageConfigSource
+					if pmLocation != storageLocation {
+						source = "on PodMigration " + DefaultPodMigrationName
+					}
+					warnUnscopedStorageLocation(namespace, source, pmLocation)
+				}
+			}
+		}
 		return true, nil
 	}
 
