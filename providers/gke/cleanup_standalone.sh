@@ -101,13 +101,19 @@ if kubectl --context="${CONTEXT}" get namespace pod-migration-system >/dev/null 
     # pointing at a missing controller. The webhook names are kubebuilder defaults, so only
     # delete them when they target the pod-migration-system webhook service.
     for wh in mutatingwebhookconfiguration/mutating-webhook-configuration validatingwebhookconfiguration/validating-webhook-configuration; do
-      wh_ns=$(kubectl --context="${CONTEXT}" get "${wh}" -o jsonpath='{.webhooks[0].clientConfig.service.namespace}' 2>/dev/null || true)
+      wh_ns=""
+      for _ in 1 2 3; do
+        wh_ns=$(kubectl --context="${CONTEXT}" get "${wh}" -o jsonpath='{.webhooks[0].clientConfig.service.namespace}' 2>/dev/null || true)
+        [[ -n "${wh_ns}" ]] && break
+        kubectl --context="${CONTEXT}" get "${wh}" >/dev/null 2>&1 || break
+        sleep 2
+      done
       if [[ "${wh_ns}" == "pod-migration-system" ]]; then
         kubectl --context="${CONTEXT}" delete "${wh}" --ignore-not-found || true
       fi
     done
-    kubectl --context="${CONTEXT}" delete validatingadmissionpolicybinding pod-migration-restore-order --ignore-not-found || true
-    kubectl --context="${CONTEXT}" delete validatingadmissionpolicy pod-migration-restore-order --ignore-not-found || true
+    kubectl --context="${CONTEXT}" delete validatingadmissionpolicybinding pod-migration-restore-order pod-migration-restore-order-on-bind --ignore-not-found || true
+    kubectl --context="${CONTEXT}" delete validatingadmissionpolicy pod-migration-restore-order pod-migration-restore-order-on-bind --ignore-not-found || true
     kubectl --context="${CONTEXT}" delete flowschema pod-migration-controller --ignore-not-found || true
     kubectl --context="${CONTEXT}" delete prioritylevelconfiguration pod-migration-controller --ignore-not-found || true
     kubectl --context="${CONTEXT}" delete clusterrolebinding pm-manager-rolebinding --ignore-not-found || true
