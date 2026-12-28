@@ -40,6 +40,8 @@ export CERTIFICATE_MAP="${CERTIFICATE_MAP:-notebooks-gke}"
 export CONTEXT="${CONTEXT:-gke_${PROJECT_ID}_${LOCATION}_${CLUSTER_NAME}}"
 export REGISTRY="${REGISTRY:-ghcr.io/gke-labs/workspaces}"
 export TAG="${TAG:-latest}"
+export UPSTREAM_REGISTRY="${UPSTREAM_REGISTRY:-ghcr.io/kubeflow/notebooks}"
+export UPSTREAM_TAG="${UPSTREAM_TAG:-sha-2215b2f}"
 
 # Optional: Custom domain (e.g., "notebooks.example.com" or "workspaces.example.com").
 # If unset or empty, defaults automatically to "notebooks.<GLOBAL_EXTERNAL_IP>.sslip.io" (zero DNS setup required).
@@ -136,6 +138,8 @@ echo "  TENANT_NAMESPACE:    ${TENANT_NAMESPACE}"
 echo "  REPO_NAME:           ${REPO_NAME}"
 echo "  REGISTRY:            ${REGISTRY}"
 echo "  TAG:                 ${TAG}"
+echo "  UPSTREAM_REGISTRY:   ${UPSTREAM_REGISTRY}"
+echo "  UPSTREAM_TAG:        ${UPSTREAM_TAG}"
 echo "  SNAPSHOT_GCS_BUCKET: ${SNAPSHOT_GCS_BUCKET}"
 echo "  INSTALL_TRAINER:     ${INSTALL_TRAINER}"
 echo "  INSTALL_SPARK:       ${INSTALL_SPARK_OPERATOR}"
@@ -181,6 +185,16 @@ else
     --quiet
 
   echo "Waiting for GatewayClass 'gke-l7-global-external-managed' to become Accepted..."
+  for i in {1..60}; do
+    if kubectl --context="${CONTEXT}" get gatewayclass/gke-l7-global-external-managed >/dev/null 2>&1; then
+      break
+    fi
+    if [[ "${i}" -eq 60 ]]; then
+      echo "ERROR: GatewayClass 'gke-l7-global-external-managed' was not created after 5m." >&2
+      exit 1
+    fi
+    sleep 5
+  done
   kubectl --context="${CONTEXT}" wait gatewayclass/gke-l7-global-external-managed \
     --for=condition=Accepted --timeout=10m
 fi
@@ -473,9 +487,9 @@ resolve_image() {
 
 export PROXY_IMAGE="${PROXY_IMAGE:-$(resolve_image "${REGISTRY}/gke-access-proxy:${TAG}")}"
 export SNAPSHOT_IMAGE="${SNAPSHOT_IMAGE:-$(resolve_image "${REGISTRY}/gke-snapshot-addon:${TAG}")}"
-export FRONTEND_IMAGE="${FRONTEND_IMAGE:-$(resolve_image "${REGISTRY}/gke-frontend:${TAG}")}"
-export CONTROLLER_IMAGE="${CONTROLLER_IMAGE:-$(resolve_image "${REGISTRY}/gke-controller:${TAG}")}"
-export BACKEND_IMAGE="${BACKEND_IMAGE:-$(resolve_image "${REGISTRY}/gke-backend:${TAG}")}"
+export FRONTEND_IMAGE="${FRONTEND_IMAGE:-$(resolve_image "${UPSTREAM_REGISTRY}/workspaces-frontend:${UPSTREAM_TAG}")}"
+export CONTROLLER_IMAGE="${CONTROLLER_IMAGE:-$(resolve_image "${UPSTREAM_REGISTRY}/workspaces-controller:${UPSTREAM_TAG}")}"
+export BACKEND_IMAGE="${BACKEND_IMAGE:-$(resolve_image "${UPSTREAM_REGISTRY}/workspaces-backend:${UPSTREAM_TAG}")}"
 
 jq -n \
   --arg cidr "${CONTROL_PLANE_CIDR}" \

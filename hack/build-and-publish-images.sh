@@ -23,12 +23,11 @@
 #    - Apache Spark (spark-py312)
 #    - Agent Sandbox MCP Server (agent-sandbox-mcp-server)
 #
-# 2. Standalone GKE Workspaces Core Images (from providers/gke/deploy_standalone.sh):
+# 2. Standalone GKE Workspaces Provider Images (from providers/gke/):
 #    - GKE Access Proxy   (gke-access-proxy)   from providers/gke/Dockerfile
 #    - GKE Snapshot Addon (gke-snapshot-addon) from providers/gke/snapshot.Dockerfile
-#    - GKE Frontend       (gke-frontend)       from providers/gke/frontend.Dockerfile
-#    - GKE Controller     (gke-controller)     from workspaces/controller/Dockerfile
-#    - GKE Backend        (gke-backend)        from workspaces/backend/Dockerfile
+#    (Upstream controller, backend, and frontend images are consumed directly
+#     from ghcr.io/kubeflow/notebooks.)
 # ==============================================================================
 
 set -euo pipefail
@@ -77,7 +76,7 @@ Build and publish prebuilt Docker images from images/ and providers/gke/ to GitH
 Target Selection Options:
   --all                          Build and publish ALL workspace and provider images (default)
   --workspace-images, --images   Build only custom workspace images (codeserver, jupyterlab, spark, mcp-server)
-  --provider-images, --standalone Build only standalone core images (access-proxy, snapshot-addon, frontend, controller, backend)
+  --provider-images, --standalone Build only standalone GKE provider images (access-proxy, snapshot-addon)
   --include-mcp-server           Include agent-sandbox-mcp-server in workspace builds (default: true)
   --no-mcp-server                Exclude agent-sandbox-mcp-server from workspace builds
 
@@ -88,9 +87,6 @@ Individual Target Options:
   --mcp-server                   Agent Sandbox MCP server (agent-sandbox-mcp-server)
   --access-proxy                 GKE Access Proxy (gke-access-proxy)
   --snapshot-addon               GKE Snapshot Addon (gke-snapshot-addon)
-  --frontend                     GKE Frontend (gke-frontend)
-  --controller                   GKE Controller (gke-controller)
-  --backend                      GKE Backend (gke-backend)
   --image, -i <name>             Specify an individual image target by name
 
 Hardware Accelerator Variants (workspace images):
@@ -195,18 +191,6 @@ while [[ $# -gt 0 ]]; do
       SELECTED_PROVIDER_IMAGES+=("snapshot-addon")
       shift
       ;;
-    --frontend|--gke-frontend)
-      SELECTED_PROVIDER_IMAGES+=("frontend")
-      shift
-      ;;
-    --controller|--gke-controller)
-      SELECTED_PROVIDER_IMAGES+=("controller")
-      shift
-      ;;
-    --backend|--gke-backend)
-      SELECTED_PROVIDER_IMAGES+=("backend")
-      shift
-      ;;
     --image|-i)
       case "$2" in
         codeserver|codeserver-python)
@@ -227,17 +211,8 @@ while [[ $# -gt 0 ]]; do
         snapshot-addon|gke-snapshot-addon)
           SELECTED_PROVIDER_IMAGES+=("snapshot-addon")
           ;;
-        frontend|gke-frontend)
-          SELECTED_PROVIDER_IMAGES+=("frontend")
-          ;;
-        controller|gke-controller)
-          SELECTED_PROVIDER_IMAGES+=("controller")
-          ;;
-        backend|gke-backend)
-          SELECTED_PROVIDER_IMAGES+=("backend")
-          ;;
         *)
-          echo "ERROR: Unknown image name '$2'. Allowed: codeserver, jupyterlab, spark, mcp-server, access-proxy, snapshot-addon, frontend, controller, backend" >&2
+          echo "ERROR: Unknown image name '$2'. Allowed: codeserver, jupyterlab, spark, mcp-server, access-proxy, snapshot-addon" >&2
           exit 1
           ;;
       esac
@@ -445,7 +420,7 @@ if [[ "${BUILD_ALL}" == "true" ]] || \
   if [[ "${INCLUDE_MCP_SERVER}" == "true" ]]; then
     FINAL_WORKSPACE_TARGETS+=("mcp-server")
   fi
-  FINAL_PROVIDER_TARGETS=("access-proxy" "snapshot-addon" "frontend" "controller" "backend")
+  FINAL_PROVIDER_TARGETS=("access-proxy" "snapshot-addon")
 else
   if [[ "${BUILD_WORKSPACE_IMAGES}" == "true" ]]; then
     FINAL_WORKSPACE_TARGETS=("codeserver" "jupyterlab" "spark")
@@ -461,7 +436,7 @@ else
   fi
 
   if [[ "${BUILD_PROVIDER_IMAGES}" == "true" ]]; then
-    FINAL_PROVIDER_TARGETS=("access-proxy" "snapshot-addon" "frontend" "controller" "backend")
+    FINAL_PROVIDER_TARGETS=("access-proxy" "snapshot-addon")
   else
     for p in "${SELECTED_PROVIDER_IMAGES[@]}"; do
       if [[ ! " ${FINAL_PROVIDER_TARGETS[*]} " =~ " ${p} " ]]; then
@@ -764,30 +739,6 @@ if [[ ${#FINAL_PROVIDER_TARGETS[@]} -gt 0 ]]; then
           "${PROVIDERS_GKE_DIR}" \
           "${PROVIDERS_GKE_DIR}/snapshot.Dockerfile"
         ;;
-      frontend)
-        build_provider_image \
-          "GKE Frontend" \
-          "gke-frontend" \
-          "${REPO_ROOT}" \
-          "${PROVIDERS_GKE_DIR}/frontend.Dockerfile" \
-          "workspaces-frontend"
-        ;;
-      controller)
-        build_provider_image \
-          "GKE Controller" \
-          "gke-controller" \
-          "${REPO_ROOT}/workspaces/controller" \
-          "${REPO_ROOT}/workspaces/controller/Dockerfile" \
-          "workspaces-controller"
-        ;;
-      backend)
-        build_provider_image \
-          "GKE Backend" \
-          "gke-backend" \
-          "${REPO_ROOT}/workspaces" \
-          "${REPO_ROOT}/workspaces/backend/Dockerfile" \
-          "workspaces-backend"
-        ;;
     esac
   done
 fi
@@ -803,9 +754,6 @@ export REGISTRY="${REGISTRY_PATH}"
 export TAG="${IMAGE_TAG}"
 export PROXY_IMAGE="${REGISTRY_PATH}/gke-access-proxy:${IMAGE_TAG}"
 export SNAPSHOT_IMAGE="${REGISTRY_PATH}/gke-snapshot-addon:${IMAGE_TAG}"
-export FRONTEND_IMAGE="${REGISTRY_PATH}/gke-frontend:${IMAGE_TAG}"
-export CONTROLLER_IMAGE="${REGISTRY_PATH}/gke-controller:${IMAGE_TAG}"
-export BACKEND_IMAGE="${REGISTRY_PATH}/gke-backend:${IMAGE_TAG}"
 export JUPYTERLAB_IMAGE="${REGISTRY_PATH}/jupyterlab:${IMAGE_TAG}"
 export CODESERVER_IMAGE="${REGISTRY_PATH}/codeserver-python:${IMAGE_TAG}"
 export SPARK_IMAGE="${REGISTRY_PATH}/spark-py312:${IMAGE_TAG}"
@@ -820,10 +768,7 @@ if [[ -n "${OUTPUT_JSON_FILE}" ]]; then
 {
   "images": {
     "proxy": "${REGISTRY_PATH}/gke-access-proxy:${IMAGE_TAG}",
-    "snapshot": "${REGISTRY_PATH}/gke-snapshot-addon:${IMAGE_TAG}",
-    "frontend": "${REGISTRY_PATH}/gke-frontend:${IMAGE_TAG}",
-    "controller": "${REGISTRY_PATH}/gke-controller:${IMAGE_TAG}",
-    "backend": "${REGISTRY_PATH}/gke-backend:${IMAGE_TAG}"
+    "snapshot": "${REGISTRY_PATH}/gke-snapshot-addon:${IMAGE_TAG}"
   }
 }
 EOF
