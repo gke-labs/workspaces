@@ -34,6 +34,8 @@ metadata:
   annotations:
     # enable pod snapshot and resume for all workspaces (all CPU and GPU podconfigs are resumable)
     snapshot.workspaces.gke.io/enabled: "true"
+    # enable live node-drain Pod Migration alongside UI pause/resume (falls back cleanly to per-Workspace PodSnapshotPolicy if pod-migration is not installed)
+    pod-migration.gke.io/enabled: "true"
     snapshot.workspaces.gke.io/storage-config: "kubeflow-pod-snapshot-storage-config"
 spec:
   spawner:
@@ -180,6 +182,9 @@ spec:
         - name: "dshm"
           emptyDir:
             medium: "Memory"
+            # Explicit sizeLimit keeps tmpfs mount options identical across nodes so
+            # cross-node gVisor PodSnapshot / PodMigration restores pass spec validation.
+            sizeLimit: "1Gi"
       mainContainer:
         securityContext:
           allowPrivilegeEscalation: false

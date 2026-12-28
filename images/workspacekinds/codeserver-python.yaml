@@ -194,6 +194,9 @@ spec:
         - name: "dshm"
           emptyDir:
             medium: "Memory"
+            # Explicit sizeLimit keeps tmpfs mount options identical across nodes for
+            # cross-node gVisor PodSnapshot / PodMigration restores.
+            sizeLimit: "1Gi"
       mainContainer:
         securityContext:
           allowPrivilegeEscalation: false
