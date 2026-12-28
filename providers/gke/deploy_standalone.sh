@@ -871,7 +871,13 @@ echo "Step 9: Configuring Snapshot GCS Bucket & Workload Identity..."
 echo "=================================================================="
 if ! gcloud storage buckets describe "gs://${SNAPSHOT_GCS_BUCKET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
   echo "Creating GCS bucket gs://${SNAPSHOT_GCS_BUCKET}..."
-  gcloud storage buckets create "gs://${SNAPSHOT_GCS_BUCKET}" --location="${REGION}" --project="${PROJECT_ID}" || true
+  # GKE PodSnapshot's finalizer (gps-controller) requires Hierarchical Namespace
+  # (which requires Uniform Bucket-Level Access) to delete GCS snapshot folders.
+  gcloud storage buckets create "gs://${SNAPSHOT_GCS_BUCKET}" \
+    --location="${REGION}" \
+    --uniform-bucket-level-access \
+    --enable-hierarchical-namespace \
+    --project="${PROJECT_ID}" || true
 fi
 gcloud storage buckets add-iam-policy-binding "gs://${SNAPSHOT_GCS_BUCKET}" \
   --member="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/namespace/${TENANT_NAMESPACE}" \

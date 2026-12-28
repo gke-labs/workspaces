@@ -21,9 +21,10 @@ with GKE Pod Snapshots using
    - Runs `providers/gke/deploy_standalone.sh`.
    - Verifies all platform deployments (`workspaces-controller`,
      `workspaces-backend`, `workspaces-frontend`, `gke-access-proxy`,
-     `gke-workspace-snapshot-addon`), `WorkspaceKind`s (`jupyterlab`,
-     `codeserver`), `ComputeClass`es (`gpu-t4-spot`), and
-     `PodSnapshotStorageConfig` (`Ready=True`).
+     `gke-workspace-snapshot-addon`, and `pod-migration-controller`),
+     `WorkspaceKind`s (`jupyterlab`, `codeserver`, `jupyterlab-resumable`),
+     `ComputeClass`es (`gpu-t4-spot`), `pod-migration.gke.io/managed=true` on
+     `${TENANT_NAMESPACE}`, and `PodSnapshotStorageConfig` (`Ready=True`).
 4. **Resumable WorkspaceKind & Workspace** (`examples/resumable-notebooks/`):
    - Registers `jupyterlab-resumable` with `envsubst '${GCS_BUCKET}'`.
    - Creates a `notebooks-gke-rwo` home PVC and a `jupyterlab-resumable` CPU
@@ -51,7 +52,20 @@ with GKE Pod Snapshots using
      (`same process`, `array bit-identical`, `numerical consistency`,
      `in-memory variables preserved`, `process was frozen during pause`,
      `cpu compute operational`), matching PID, and zero `[FAIL]`.
-6. **Teardown & Cluster Deletion** (runs automatically on exit):
+6. **Eviction-triggered cross-node Pod Migration** (when `VERIFY_POD_MIGRATION=true`, default):
+   - Verifies `PodMigration/kubeflow-pod-migration` reaches `Ready=True` with
+     namespace-scoped storage (`gs://<snapshot-bucket>/<namespace>/...`) and a
+     single managed `PodSnapshotPolicy` (`psp-kubeflow-pod-migration-manual`).
+   - Establishes an ephemeral `/tmp` marker file and live Jupyter kernel
+     in-memory state (NumPy array + marker variable).
+   - Cordons the Pod's origin gVisor node (on Standard clusters with 2 gVisor
+     nodes) and submits a `policy/v1` Eviction, verifying `PodMigrationJob`
+     reaches `Succeeded` and the replacement Pod restores on a different gVisor
+     node.
+   - Reconnects to the **same** `kernel_id` on the migrated Pod and asserts
+     identical PID, bit-identical in-memory state, preserved `/tmp` marker, and
+     automatic GC of the consumed `psmt-*` `PodSnapshot`.
+7. **Teardown & Cluster Deletion** (runs automatically on exit):
    - Runs `providers/gke/cleanup_standalone.sh` with
      `DELETE_EDGE_RESOURCES=true` and `DELETE_SNAPSHOT_BUCKET=true`.
    - Deletes the data GCS bucket, the per-cluster GCLB health-check firewall
@@ -89,6 +103,7 @@ platform deployment, and cluster deletion).
 | `CLUSTER_NAME` | `kf-e2e-<MMDD-HHMMSS>` | Unique per-run GKE cluster name |
 | `TENANT_NAMESPACE` | `kubeflow-user` | Tenant namespace for Workspaces |
 | `PAUSE_HOLD_SECONDS` | `10` | Seconds to stay paused before resuming |
+| `VERIFY_POD_MIGRATION` | `true` | Run Step 7 eviction-triggered cross-node Pod Migration verification (`false` to skip) |
 | `KEEP_ON_FAILURE` | `false` | Set `true` to preserve the cluster if the test fails (for debugging) |
 | `CLEANUP_ON_EXIT` | `true` | Set `false` to skip all teardown steps on exit |
 | `SKIP_CLUSTER_CREATE` | `false` | Reuse an existing cluster named `CLUSTER_NAME` |

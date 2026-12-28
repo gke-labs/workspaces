@@ -460,6 +460,46 @@ def run_in_pod_phase(phase: str, payload: dict[str, Any]) -> dict[str, Any]:
             "step3_out": step3_out,
         }
 
+    if phase == "migration_pre":
+        remote_nb_name = payload.get("remote_nb_name", "pod_migration_e2e.ipynb")
+        client.upload_notebook(
+            remote_nb_name,
+            {
+                "cells": [],
+                "metadata": {},
+                "nbformat": 4,
+                "nbformat_minor": 5,
+            },
+        )
+        kernel_id = client.create_session(remote_nb_name)
+        pre_out, _ = client.execute_code(
+            kernel_id, payload["code"], "Pod Migration Pre-Eviction Setup"
+        )
+        return {
+            "kernel_id": kernel_id,
+            "stdout": pre_out,
+        }
+
+    if phase == "migration_post":
+        kernel_id = payload["kernel_id"]
+        kernels = client.list_kernels()
+        live_ids = [k.get("id") for k in kernels]
+        if kernel_id not in live_ids:
+            raise AssertionError(
+                f"Original kernel_id {kernel_id!r} not found after pod migration! "
+                f"Active kernels: {live_ids}"
+            )
+        log(
+            f"Verified original kernel_id '{kernel_id}' is still alive after migration!"
+        )
+        post_out, _ = client.execute_code(
+            kernel_id, payload["code"], "Pod Migration Post-Restore Verification"
+        )
+        return {
+            "live_ids": live_ids,
+            "stdout": post_out,
+        }
+
     raise ValueError(f"Unknown in-pod phase: {phase!r}")
 
 
@@ -722,7 +762,11 @@ def main() -> int:
         help="Timeout for each wait phase (Running / Paused / Restored)",
     )
     # Internal flags used when invoked inside the Workspace Pod via `kubectl exec`
-    parser.add_argument("--in-pod-phase", choices=["pre", "post"], default=None)
+    parser.add_argument(
+        "--in-pod-phase",
+        choices=["pre", "post", "migration_pre", "migration_post"],
+        default=None,
+    )
     parser.add_argument("--payload-b64", default="")
     args = parser.parse_args()
 
