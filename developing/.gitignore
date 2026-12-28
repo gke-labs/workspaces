@@ -1,9 +1,0 @@
-# Binaries for programs and plugins
-*.exe
-*.exe~
-*.dll
-*.so
-*.dylib
-bin/*
-# Local tilt settings (see tilt-config.mk.example)
-tilt-config.mk

@@ -11,9 +11,9 @@
   "iapAudience": "",
   "tenants": ["team-a"],
   "images": {
-    "controller": "ghcr.io/gke-labs/workspaces/gke-controller:latest",
-    "backend": "ghcr.io/gke-labs/workspaces/gke-backend:latest",
-    "frontend": "ghcr.io/gke-labs/workspaces/gke-frontend:latest",
+    "controller": "ghcr.io/kubeflow/notebooks/workspaces-controller:sha-2215b2f",
+    "backend": "ghcr.io/kubeflow/notebooks/workspaces-backend:sha-2215b2f",
+    "frontend": "ghcr.io/kubeflow/notebooks/workspaces-frontend:sha-2215b2f",
     "proxy": "ghcr.io/gke-labs/workspaces/gke-access-proxy:latest",
     "snapshot": "ghcr.io/gke-labs/workspaces/gke-snapshot-addon:latest"
   }
