@@ -70,6 +70,7 @@ export WORKSPACE_NAME="${WORKSPACE_NAME:-e2e-cpu-resumable}"
 export PVC_NAME="${PVC_NAME:-${WORKSPACE_NAME}-home}"
 export PAUSE_HOLD_SECONDS="${PAUSE_HOLD_SECONDS:-10}"
 export STEP_TIMEOUT_SECONDS="${STEP_TIMEOUT_SECONDS:-600}"
+export VERIFY_POD_MIGRATION="${VERIFY_POD_MIGRATION:-true}"
 
 # Lifecycle controls
 export CLEANUP_ON_EXIT="${CLEANUP_ON_EXIT:-true}"
@@ -80,6 +81,7 @@ export SKIP_CLUSTER_DELETE="${SKIP_CLUSTER_DELETE:-false}"
 NOTEBOOK_PATH="${REPO_ROOT}/examples/resumable-notebooks/cpu_checkpoint_restore_example.ipynb"
 WORKSPACEKIND_RESUMABLE="${REPO_ROOT}/examples/resumable-notebooks/manifests/workspacekind-resumable.yaml"
 VERIFIER_SCRIPT="${SCRIPT_DIR}/verify_cpu_checkpoint_restore.py"
+MIGRATION_VERIFIER_SCRIPT="${SCRIPT_DIR}/verify_pod_migration.py"
 
 # Runtime state tracked for cleanup
 CLUSTER_CREATED=false
@@ -175,6 +177,7 @@ log "  SNAPSHOT_GCS_BUCKET: ${SNAPSHOT_GCS_BUCKET}"
 log "  ADDRESS_NAME:        ${ADDRESS_NAME}"
 log "  CERTIFICATE_MAP:     ${CERTIFICATE_MAP}"
 log "  WORKSPACE_NAME:      ${WORKSPACE_NAME}"
+log "  VERIFY_POD_MIGRATION:${VERIFY_POD_MIGRATION}"
 log "=================================================================="
 
 for bin in gcloud kubectl jq python3 envsubst git curl; do
@@ -184,6 +187,7 @@ done
 [[ -f "${NOTEBOOK_PATH}" ]] || die "Notebook not found: ${NOTEBOOK_PATH}"
 [[ -f "${WORKSPACEKIND_RESUMABLE}" ]] || die "WorkspaceKind manifest not found: ${WORKSPACEKIND_RESUMABLE}"
 [[ -f "${VERIFIER_SCRIPT}" ]] || die "Verifier script not found: ${VERIFIER_SCRIPT}"
+[[ -f "${MIGRATION_VERIFIER_SCRIPT}" ]] || die "Pod migration verifier script not found: ${MIGRATION_VERIFIER_SCRIPT}"
 
 ACTIVE_ACCOUNT="$(gcloud auth list --filter='status:ACTIVE' --format='value(account)' 2>/dev/null | head -n1 || true)"
 [[ -n "${ACTIVE_ACCOUNT}" ]] || die "No active gcloud account. Run 'gcloud auth login' first."
@@ -227,6 +231,13 @@ if [[ "${SKIP_CLUSTER_CREATE}" != "true" ]]; then
     CLUSTER_CREATED=true
 
     log "Step 1b: Creating gVisor node pool 'gvisor-pool' for GKE Pod Snapshots..."
+    GVISOR_MIN_NODES=0
+    GVISOR_NUM_NODES=1
+    if [[ "${VERIFY_POD_MIGRATION}" == "true" ]]; then
+      # Two identical gVisor nodes allow verifying cross-node live Pod Migration immediately.
+      GVISOR_MIN_NODES=2
+      GVISOR_NUM_NODES=2
+    fi
     gcloud container node-pools create gvisor-pool \
       --cluster="${CLUSTER_NAME}" \
       --project="${PROJECT_ID}" \
@@ -235,7 +246,8 @@ if [[ "${SKIP_CLUSTER_CREATE}" != "true" ]]; then
       --sandbox type=gvisor \
       --machine-type=e2-standard-4 \
       --workload-metadata=GKE_METADATA \
-      --enable-autoscaling --min-nodes=0 --max-nodes=3 \
+      --num-nodes="${GVISOR_NUM_NODES}" \
+      --enable-autoscaling --min-nodes="${GVISOR_MIN_NODES}" --max-nodes=3 \
       --quiet
   else
     die "Unsupported CLUSTER_MODE='${CLUSTER_MODE}'. Use 'standard' or 'autopilot'."
@@ -309,10 +321,20 @@ for deploy in workspaces-controller workspaces-backend workspaces-frontend gke-a
   kubectl --context="${CONTEXT}" -n kubeflow-workspaces rollout status "deployment/${deploy}" --timeout=5m
 done
 
-for wk in jupyterlab codeserver; do
+for wk in jupyterlab codeserver jupyterlab-resumable; do
   kubectl --context="${CONTEXT}" get workspacekind "${wk}" >/dev/null || \
     die "Expected WorkspaceKind '${wk}' not found after deploy_standalone.sh."
 done
+
+if [[ "${VERIFY_POD_MIGRATION}" == "true" ]]; then
+  log "Verifying pod-migration-controller deployment and managed namespace label..."
+  kubectl --context="${CONTEXT}" -n pod-migration-system rollout status \
+    deployment/pod-migration-controller --timeout=5m
+  MANAGED_LABEL="$(kubectl --context="${CONTEXT}" get namespace "${TENANT_NAMESPACE}" \
+    -o jsonpath='{.metadata.labels.pod-migration\.gke\.io/managed}' 2>/dev/null || true)"
+  [[ "${MANAGED_LABEL}" == "true" ]] || \
+    die "Expected namespace '${TENANT_NAMESPACE}' to have label pod-migration.gke.io/managed=true, got '${MANAGED_LABEL}'."
+fi
 
 kubectl --context="${CONTEXT}" get computeclass gpu-t4-spot >/dev/null || \
   die "Expected ComputeClass 'gpu-t4-spot' not found (examples/README.md Step 6)."
@@ -376,20 +398,37 @@ spec:
       podConfig: "small_cpu"
 EOF
 
-log "Waiting for PodSnapshotStorageConfig 'kubeflow-pod-snapshot-storage-config' to become Ready..."
-for i in $(seq 1 60); do
-  pssc_ready="$(kubectl --context="${CONTEXT}" get podsnapshotstorageconfig kubeflow-pod-snapshot-storage-config \
-    -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
-  if [[ "${pssc_ready}" == "True" ]]; then
-    log "PodSnapshotStorageConfig 'kubeflow-pod-snapshot-storage-config' is Ready."
-    break
-  fi
-  if [[ "${i}" -eq 60 ]]; then
-    kubectl --context="${CONTEXT}" describe podsnapshotstorageconfig kubeflow-pod-snapshot-storage-config || true
-    die "PodSnapshotStorageConfig 'kubeflow-pod-snapshot-storage-config' did not become Ready."
-  fi
-  sleep 5
-done
+if [[ "${VERIFY_POD_MIGRATION}" == "true" ]]; then
+  log "Waiting for PodMigration 'kubeflow-pod-migration' in '${TENANT_NAMESPACE}' to become Ready..."
+  for i in $(seq 1 60); do
+    pm_ready="$(kubectl --context="${CONTEXT}" -n "${TENANT_NAMESPACE}" get podmigration.podmigration.gke.io kubeflow-pod-migration \
+      -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
+    if [[ "${pm_ready}" == "True" ]]; then
+      log "PodMigration 'kubeflow-pod-migration' is Ready."
+      break
+    fi
+    if [[ "${i}" -eq 60 ]]; then
+      kubectl --context="${CONTEXT}" -n "${TENANT_NAMESPACE}" describe podmigration.podmigration.gke.io kubeflow-pod-migration || true
+      die "PodMigration 'kubeflow-pod-migration' did not become Ready."
+    fi
+    sleep 5
+  done
+else
+  log "Waiting for PodSnapshotStorageConfig 'kubeflow-pod-snapshot-storage-config' to become Ready..."
+  for i in $(seq 1 60); do
+    pssc_ready="$(kubectl --context="${CONTEXT}" get podsnapshotstorageconfig kubeflow-pod-snapshot-storage-config \
+      -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
+    if [[ "${pssc_ready}" == "True" ]]; then
+      log "PodSnapshotStorageConfig 'kubeflow-pod-snapshot-storage-config' is Ready."
+      break
+    fi
+    if [[ "${i}" -eq 60 ]]; then
+      kubectl --context="${CONTEXT}" describe podsnapshotstorageconfig kubeflow-pod-snapshot-storage-config || true
+      die "PodSnapshotStorageConfig 'kubeflow-pod-snapshot-storage-config' did not become Ready."
+    fi
+    sleep 5
+  done
+fi
 
 # ------------------------------------------------------------------------------
 # Step 6: Run cpu_checkpoint_restore_example.ipynb with PodSnapshot
@@ -406,6 +445,22 @@ python3 "${VERIFIER_SCRIPT}" \
   --gcs-bucket "${GCS_BUCKET}" \
   --pause-hold-seconds "${PAUSE_HOLD_SECONDS}" \
   --timeout-seconds "${STEP_TIMEOUT_SECONDS}"
+
+if [[ "${VERIFY_POD_MIGRATION}" == "true" ]]; then
+  # ------------------------------------------------------------------------------
+  # Step 7: Verify eviction-triggered cross-node live Pod Migration
+  # ------------------------------------------------------------------------------
+  log "=================================================================="
+  log "Step 7: Verifying eviction-triggered cross-node Pod Migration..."
+  log "=================================================================="
+  python3 "${MIGRATION_VERIFIER_SCRIPT}" \
+    --context "${CONTEXT}" \
+    --namespace "${TENANT_NAMESPACE}" \
+    --workspace "${WORKSPACE_NAME}" \
+    --snapshot-bucket "${SNAPSHOT_GCS_BUCKET}" \
+    --cluster-mode "${CLUSTER_MODE}" \
+    --timeout-seconds "${STEP_TIMEOUT_SECONDS}"
+fi
 
 TEST_PASSED=true
 log "=================================================================="
